@@ -27,12 +27,18 @@ static void read_launcher_override(const char *root_dir, const char *stub_name,
                                    char *target_name, const size_t target_size,
                                    char *extra_args, const size_t args_size) {
     extra_args[0] = '\0';
-    char cfg_path[1024];
-    snprintf(cfg_path, sizeof(cfg_path), "%s/%s.ini", root_dir, stub_name);
-    FILE *f = fopen(cfg_path, "r");
-    if (!f) {
-        snprintf(cfg_path, sizeof(cfg_path), "%s/launcher.ini", root_dir);
+    char cfg_path[4608];
+    FILE *f = NULL;
+
+    int n = snprintf(cfg_path, sizeof(cfg_path), "%s/%s.ini", root_dir, stub_name);
+    if (n > 0 && (size_t)n < sizeof(cfg_path)) {
         f = fopen(cfg_path, "r");
+    }
+    if (!f) {
+        n = snprintf(cfg_path, sizeof(cfg_path), "%s/launcher.ini", root_dir);
+        if (n > 0 && (size_t)n < sizeof(cfg_path)) {
+            f = fopen(cfg_path, "r");
+        }
     }
     if (!f) return;
 
