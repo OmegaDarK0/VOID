@@ -284,6 +284,9 @@ VOID_API void void_log_set_dir_path(const char *dir_path);
 VOID_API void void_log_set_max_files(uint32 max_files);
 VOID_API void void_log_set_hidden(bool hidden);
 
+VOID_API bool void_console_enable_input(bool enable);
+VOID_API bool void_console_poll_line(char *out_buf, uint64 out_size);
+
 // ============================================================================
 // FILE I/O (file.c)
 // ============================================================================

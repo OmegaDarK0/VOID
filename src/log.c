@@ -12,6 +12,8 @@
     #include <windows.h>
     #define VOID_GETPID() ((uint32)GetCurrentProcessId())
 #else
+    #include <poll.h>
+    #include <termios.h>
     #include <dirent.h>
     #include <sys/stat.h>
     #include <unistd.h>
@@ -84,8 +86,48 @@ static bool s_app_name_custom = false;
 static char s_config_dir[MAX_LOG_PATH] = "logs";
 static uint32 s_max_files = 10;
 static bool s_hidden_dir = true;
-static VoidLogLevel  s_min_level = VOID_LOG_DEBUG;
+static VoidLogLevel s_min_level = VOID_LOG_DEBUG;
 static VoidLogTarget s_targets = VOID_LOG_TARGET_ALL;
+
+static bool s_prompt_enabled = false;
+static bool s_prompt_visible = false;
+static char s_prompt_input[256] = {0};
+static uint32 s_prompt_len = 0;
+
+#ifdef _WIN32
+static HANDLE s_stdin_handle = INVALID_HANDLE_VALUE;
+static DWORD s_orig_in_mode = 0;
+static bool s_stdin_mode_saved = false;
+#else
+static struct termios s_orig_termios;
+static bool s_termios_saved = false;
+#endif
+
+static void clear_prompt_line(void) {
+    if (!s_prompt_visible) return;
+#ifdef _WIN32
+    if (s_use_win32_console_attr && s_console_handle != INVALID_HANDLE_VALUE) {
+        CONSOLE_SCREEN_BUFFER_INFO csbi;
+        if (GetConsoleScreenBufferInfo(s_console_handle, &csbi)) {
+            const COORD line_start = { 0, csbi.dwCursorPosition.Y };
+            DWORD written = 0;
+            FillConsoleOutputCharacterA(s_console_handle, ' ', (DWORD)csbi.dwSize.X, line_start, &written);
+            SetConsoleCursorPosition(s_console_handle, line_start);
+        }
+    } else
+#endif
+    {
+        printf("\r\x1b[2K");
+    }
+    s_prompt_visible = false;
+}
+
+static void draw_prompt_line(void) {
+    if (!s_prompt_enabled) return;
+    printf("\r> %s", s_prompt_input);
+    fflush(stdout);
+    s_prompt_visible = true;
+}
 
 static void detect_app_name(char *out_name, const size_t out_size) {
     if (!out_name || out_size == 0) return;
@@ -134,7 +176,7 @@ static void resolve_log_dir(const char *raw_dir, const bool hidden, char *out_di
     for (char *p = cleaned; *p; ++p) {
         if (*p == '/' || *p == '\\') last_sep = p;
     }
-    const char *leaf = last_sep ? (last_sep + 1) : cleaned;
+    const char *leaf = last_sep ? last_sep + 1 : cleaned;
     const bool starts_with_dot = (leaf[0] == '.');
     if (hidden && !starts_with_dot) {
         if (last_sep) {
@@ -403,7 +445,7 @@ void void_log_set_max_files(const uint32 max_files) {
     if (s_max_files == 0 && s_log_file) {
         fclose(s_log_file);
         s_log_file = NULL;
-    } else if (s_file_initialized && (s_targets & VOID_LOG_TARGET_FILE) && s_max_files > 0) {
+    } else if (s_file_initialized && s_targets & VOID_LOG_TARGET_FILE && s_max_files > 0) {
         char resolved_dir[MAX_LOG_PATH];
         resolve_log_dir(s_config_dir, s_hidden_dir, resolved_dir, sizeof(resolved_dir));
         prune_oldest_logs(resolved_dir, s_max_files);
@@ -476,6 +518,9 @@ void void_log_flush(void) {
         open_dated_log_file();
     }
     bool wrote_to_file = false;
+    if (log_to_console) {
+        clear_prompt_line();
+    }
     while (tail != void_atomic_load(&s_log_head)) {
         const uint32 ring_index = tail % MAX_LOG_ENTRIES;
         VoidLogEntry *entry = &s_log_buffer[ring_index];
@@ -573,7 +618,11 @@ void void_log_flush(void) {
         void_atomic_store(&s_log_tail, tail);
     }
     if (log_to_console) {
-        fflush(stdout);
+        if (s_prompt_enabled) {
+            draw_prompt_line();
+        } else {
+            fflush(stdout);
+        }
     }
     if (wrote_to_file && s_log_file) {
         fflush(s_log_file);
@@ -581,10 +630,136 @@ void void_log_flush(void) {
 }
 
 void void_log_exit(void) {
+    void_console_enable_input(false);
     void_log_flush();
     if (s_log_file) {
         fclose(s_log_file);
         s_log_file = NULL;
     }
     s_file_initialized = false;
+}
+
+bool void_console_enable_input(const bool enable) {
+    if (enable == s_prompt_enabled) return s_prompt_enabled;
+
+    if (!enable) {
+        clear_prompt_line();
+#ifdef _WIN32
+        if (s_stdin_mode_saved && s_stdin_handle != INVALID_HANDLE_VALUE) {
+            SetConsoleMode(s_stdin_handle, s_orig_in_mode);
+            s_stdin_mode_saved = false;
+        }
+#else
+        if (s_termios_saved) {
+            tcsetattr(STDIN_FILENO, TCSANOW, &s_orig_termios);
+            s_termios_saved = false;
+        }
+#endif
+        s_prompt_enabled = false;
+        s_prompt_len = 0;
+        s_prompt_input[0] = '\0';
+        return false;
+    }
+
+#ifdef _WIN32
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    if (hIn == NULL || hIn == INVALID_HANDLE_VALUE) return false;
+    DWORD mode = 0;
+    if (!GetConsoleMode(hIn, &mode)) return false;
+    s_stdin_handle = hIn;
+    s_orig_in_mode = mode;
+    s_stdin_mode_saved = true;
+    mode &= ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+    mode |= ENABLE_PROCESSED_INPUT;
+    SetConsoleMode(hIn, mode);
+#else
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return false;
+    if (tcgetattr(STDIN_FILENO, &s_orig_termios) != 0) return false;
+    s_termios_saved = true;
+    struct termios raw = s_orig_termios;
+    raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+    raw.c_cc[VMIN]  = 0;
+    raw.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+#endif
+
+    s_prompt_len = 0;
+    s_prompt_input[0] = '\0';
+    s_prompt_enabled = true;
+    draw_prompt_line();
+    return true;
+}
+
+static bool handle_prompt_char(const unsigned char ch, char *out_buf, const uint64 out_size) {
+    if (ch == '\r' || ch == '\n') {
+        clear_prompt_line();
+        if (s_prompt_len > 0) {
+            printf("> %s\n", s_prompt_input);
+            fflush(stdout);
+            if (out_buf && out_size > 0) {
+                uint64 copy_len = s_prompt_len;
+                if (copy_len >= out_size) copy_len = out_size - 1;
+                memcpy(out_buf, s_prompt_input, copy_len);
+                out_buf[copy_len] = '\0';
+            }
+            s_prompt_len = 0;
+            s_prompt_input[0] = '\0';
+            draw_prompt_line();
+            return true;
+        }
+        draw_prompt_line();
+        return false;
+    }
+
+    if (ch == 127 || ch == '\b') {
+        if (s_prompt_len > 0) {
+            s_prompt_input[--s_prompt_len] = '\0';
+            clear_prompt_line();
+            draw_prompt_line();
+        }
+        return false;
+    }
+
+    if (ch >= 32 && ch < 127 && s_prompt_len + 1 < sizeof(s_prompt_input)) {
+        s_prompt_input[s_prompt_len++] = (char)ch;
+        s_prompt_input[s_prompt_len] = '\0';
+        draw_prompt_line();
+    }
+    return false;
+}
+
+bool void_console_poll_line(char *out_buf, const uint64 out_size) {
+    if (!s_prompt_enabled) return false;
+
+#ifdef _WIN32
+    DWORD count = 0;
+    while (GetNumberOfConsoleInputEvents(s_stdin_handle, &count) && count > 0) {
+        INPUT_RECORD rec;
+        DWORD read_count = 0;
+        if (!ReadConsoleInputA(s_stdin_handle, &rec, 1, &read_count) || read_count == 0) break;
+        if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown) {
+            const unsigned char ch = (unsigned char)rec.Event.KeyEvent.uChar.AsciiChar;
+            if (ch != 0 && handle_prompt_char(ch, out_buf, out_size)) {
+                return true;
+            }
+        }
+    }
+#else
+    struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN };
+    while (poll(&pfd, 1, 0) > 0 && pfd.revents & POLLIN) {
+        unsigned char ch = 0;
+        if (read(STDIN_FILENO, &ch, 1) != 1) break;
+        if (ch == 0x1B) {
+            while (poll(&pfd, 1, 0) > 0 && pfd.revents & POLLIN) {
+                unsigned char discard = 0;
+                if (read(STDIN_FILENO, &discard, 1) != 1) break;
+            }
+            continue;
+        }
+        if (handle_prompt_char(ch, out_buf, out_size)) {
+            return true;
+        }
+    }
+#endif
+    return false;
 }
