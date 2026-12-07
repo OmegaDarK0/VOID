@@ -2,30 +2,56 @@
 
 *Read in other languages: [Français](README.fr.md)*
 
-**VOID** is a deterministic, low-level Platform Abstraction Layer (PAL) written in strict **C17** and distributed under the **LGPL 3** license. Designed for Data-Oriented Design (DOD) and real-time graphical applications (serving as the native foundation for the **SOUL** engine), VOID enforces a zero-allocation runtime model and strict isolation from OS specifics and third-party backends.
+**VOID** is a deterministic, low-level Platform Abstraction Layer (PAL) written in strict **C17** and distributed under the **LGPL-3.0** license. Built as the native foundation for the **SOUL** engine, VOID enforces a zero-allocation runtime model, an opaque C17 ABI (`extern "C"`), and strict isolation from OS specifics and third-party backends.
 
-## 1. Philosophy & Architecture
+## 1. Philosophy & Architectural Guarantees
 
-VOID acts as a strict boundary between application/engine logic and the underlying hardware or operating system:
+VOID draws a hard boundary between engine/application logic and the operating system:
 
-* **Zero Runtime `malloc`/`free`:** All engine and subsystem allocations are served from a single OS virtual memory reservation subdivided into deterministic, spinlock-protected linear arenas (`VoidArena`).
-* **Opaque C17 ABI:** Every handle (`VoidArena`, `VoidWindow`, `VoidTexture`, `VoidSound`, `VoidMusic`) is exposed as an opaque type behind a clean `extern "C"` API (`void.h`), ensuring seamless C17/C++20 interoperability and clean DLL/SO symbol visibility (`VOID_API`).
-* **Relocatable Distribution:** Builds produce a shared library (`libVOID.so` / `VOID.dll`), the main executable inside `bin/`, and a lightweight native stub launcher (`VOID_Launcher`) at the root that resolves its own directory, sets the working directory, and forwards execution transparently.
+* **Zero Runtime `malloc`/`free`:** All allocations come from a single OS virtual memory reservation subdivided into deterministic, spinlock-protected linear arenas (`VoidArena`).
+* **Opaque C17 ABI:** Every handle (`VoidArena`, `VoidWindow`, `VoidTexture`, `VoidSound`, `VoidMusic`) is exposed behind a clean `VOID_API` boundary (`void.h`) without leaking OS or backend headers (`SDL2`, Win32, POSIX) to downstream C17/C++20 code.
+* **Relocatable by Design:** Every release ships with a lightweight native launcher stub (`VOID_Launcher`) at the root that resolves its own directory, sets the working directory, supports `.ini` target/argument overrides, and forwards execution to `bin/`.
 
-## 2. Subsystems Overview
+## 2. Architecture & Technical Specifics (`src/` — 16 Files)
 
-| Module | Source Files | Key Capabilities |
-| :--- | :--- | :--- |
-| **System & Time** | `core.c`, `time.c` | Subsystem lifecycle, logical CPU core detection (`void_get_core_count`), 64-bit OS kernel entropy (`void_get_random_seed` via `BCryptGenRandom` / `/dev/urandom`), high-resolution monotonic ticks, and delta-time calculation. |
-| **Memory Arenas** | `memory.c` | Single OS virtual memory reservation (`VirtualAlloc` / `mmap`), hierarchical sub-arenas (`ROOT_MASTER`, `LEVEL`, `FRAME`), $O(1)$ scoped rollbacks (`VoidScope`), in-place top-of-stack `realloc`, cross-arena promotion (`void_arena_memmove`), arena string helpers (`strdup`, `strndup`, `sprintf`), and real-time IEC base-2 telemetry (`B`, `KiB`, `MiB`, `GiB`). |
-| **Windowing** | `window.c` | HighDPI-aware window creation with bitmask flags, runtime setters/getters (fullscreen, borderless, resizable, mouse grab, minimize/maximize), resize event detection, and logical canvas scaling. |
-| **2D Rendering & VRAM** | `render.c`, `texture.c` | Hardware-accelerated 2D primitives (single & batched), texture loading from disk or memory, streaming pixel uploads (`void_texture_update`, `void_texture_update_rect`), off-screen FBO render targets, filtering (`NEAREST`, `LINEAR`, `BEST`), and custom blend modes (including premultiplied alpha). |
-| **Zero-Alloc Geometry** | `gfx.c` | Hardware-accelerated 2D vector tessellation using temporary frame-arena allocations (net 0 B footprint per draw): triangles, quads, textured quads, circles, ellipses, rings, capsules, pie wedges, rounded rectangles, thick lines, quadratic Bézier curves, and concave polygons (*Ear Clipping* triangulation). |
-| **Human Interface (HID)** | `input.c` | Edge-triggered keyboard, mouse, and controller states (`pressed`, `just_pressed`, `just_released`), logical-canvas mouse coordinates, scroll wheel tracking, and up to 4 hot-pluggable gamepads with radial deadzones and haptic rumble. |
-| **Spatial Audio** | `audio.c` | Multi-codec playback (`WAV`, `FLAC`, `MOD`, `MP3`, `OGG`) over 32 hardware channels with per-channel volume, master volume, and real-time 2D spatialization (360° angle panning and distance attenuation). |
-| **File I/O & Hot-Reload** | `file.c`, `library.c` | Direct OS syscalls (`CreateFileA`/`open`) for arena-backed file reads, writes, copies, and `mtime` queries, paired with dynamic library loading (`LoadLibraryA`/`dlopen`) for live gameplay module hot-reloading. |
-| **Concurrency** | `thread.c` | Detached worker threads, thread IDs, sleep, hardware spinlock backoff (`void_processor_pause`), and lock-free atomic operations (`load`, `store`, `increment`, `decrement`, `compare`). |
-| **Lock-Free Logging** | `log.c` | Allocation-free 1024-entry lock-free ring buffer supporting severity levels (`DEET`, `INFO`, `OK`, `WARN`, `ERROR`, `FATAL`), ANSI & Win32 console colors, automatic 1 MiB file rotation, log pruning, hidden log directories, and session headers (version, Git commit, compiler, OS/arch, CPU cores, PID). |
+Rather than wrapping OS/SDL calls one-to-one, each subsystem enforces specific design choices tailored for Data-Oriented Design (DOD) and real-time applications:
+
+### Memory Arenas (`memory.c`)
+* **Single OS Reservation:** Reserves one contiguous virtual memory block (`VirtualAlloc` on Windows, `mmap` on POSIX) as `ROOT_MASTER`, then carves up to 16 registered sub-arenas (`void_arena_suballoc`)—each guarded by its own atomic spinlock.
+* **$O(1)$ Lifecycles:** Supports instant full resets (`void_arena_reset`) and nested scoped rollbacks (`VoidScope` via `void_arena_push` / `void_arena_pop`). Passing `NULL` automatically targets the active default arena (`void_memory_set_default_arena`).
+* **Zero-Copy Stack Tricks & Telemetry:** `void_arena_realloc` grows or shrinks in place without copying when the block sits at the top of the arena; `void_arena_memmove` promotes data across arenas and rewinds the source offset if it was the top allocation. Includes arena string utilities (`strdup`, `strndup`, `sprintf`) and live IEC base-2 telemetry (`B`, `KiB`, `MiB`, `GiB`).
+
+### Zero-Alloc Vector Geometry & 2D Rendering (`gfx.c`, `render.c`, `texture.c`)
+* **Net 0 B Vector Tessellation (`gfx.c`):** Hardware-accelerated 2D shapes (circles, ellipses, rings, pie wedges, capsules, rounded rectangles, thick lines, quadratic Bézier curves, regular polygons, textured quads) allocate temporary vertex/index buffers inside a `VoidScope` and pop them immediately after submission. Adaptive tessellation scales segment counts dynamically with radius (clamped 16–256).
+* **Concave Polygon Triangulation (`gfx.c`):** Automatically detects polygon convexity; convex shapes take a fast triangle-fan path, while concave shapes are triangulated on the fly via **Ear Clipping** with winding-order normalization.
+* **VRAM, FBOs & Premultiplied Alpha (`texture.c`, `render.c`):** Opaque `VoidTexture` handles store cached dimensions in the arena and support disk or memory loading (`void_texture_load_from_memory`), RGBA32 streaming pixel uploads (`update` / `update_rect`), off-screen FBO render targets (`void_texture_create_target` / `void_window_set_render_target`), per-texture filtering (`NEAREST`, `LINEAR`, `BEST`), logical canvas scaling, and custom premultiplied alpha blend modes (`VOID_BLEND_PREMULTIPLIED`, `VOID_BLEND_ADD_PREMULTIPLIED`).
+
+### Lock-Free Logging & Interactive Terminal (`log.c`)
+* **Allocation-Free Ring Buffer:** 1024-entry lock-free MPSC ring buffer (`256`-byte messages) tagged with high-resolution ticks, thread IDs, and 6 severity levels (`DEET`, `INFO`, `OK`, `WARN`, `ERROR!`, `FATAL!`).
+* **Session Headers & Auto-Rotation:** Writes structured session headers (app name, framework version, Git commit, build mode, C standard, compiler, OS/arch, CPU cores, PID), rotates files automatically at `1 MiB`, prunes old logs (`max_files`, default 10), and supports hidden log directories (`.logs` on POSIX, `FILE_ATTRIBUTE_HIDDEN` on Windows).
+* **Prompt-Safe Non-Blocking Console:** `void_console_enable_input` / `void_console_poll_line` read terminal commands asynchronously (`termios` + `poll` on POSIX, Console Input API on Windows). `void_log_flush()` automatically clears and redraws the live `> ` prompt line so background logs never corrupt user typing.
+
+### Relocatable Launcher Stub (`launcher.c`)
+* **Self-Locating Entry Point:** Resolves its own executable path (`GetModuleFileNameA` / `/proc/self/exe`), sets the working directory to the distribution root, and launches `bin/<target>`.
+* **Zero-Code Override (`.ini`):** By default, strips `_Launcher` and `.exe` from its filename to deduce the binary name in `bin/`. If `<StubName>.ini` (priority) or `launcher.ini` (fallback) exists beside the stub, it overrides the target binary and prepends default arguments before forwarding user CLI flags:
+  ```ini
+  # Example: DroneWarfare.ini (beside a renamed DroneWarfare launcher)
+  target = SOUL
+  args = --module bin/libdrone_warfare.so
+  ```
+
+### Native File I/O & Hot-Reload Foundation (`file.c`, `library.c`)
+* **Direct OS Syscalls (`file.c`):** Bypasses `stdio` buffering with `CreateFileA`/`ReadFile`/`WriteFile` (Windows) and `open(O_CLOEXEC)`/`read`/`write` (POSIX). `void_file_read` allocates directly into the default arena with a trailing `'\0'` and rolls back via `VoidScope` on read failure.
+* **Hot-Reload Primitives (`file.c`, `library.c`):** Combines nanosecond-resolution `void_file_get_mtime`, 16 KiB buffered `void_file_copy` (for shadow-copying unlocked binaries), and cross-platform dynamic loading (`LoadLibraryA`/`dlopen`) to support live gameplay module/shard hot-reloading.
+
+### Windowing & Human Interface Devices (`window.c`, `input.c`)
+* **HighDPI Windowing (`window.c`):** Bitmask-driven window and renderer creation, runtime setters/getters (desktop fullscreen, borderless, resizable, mouse grab, minimize/maximize, cursor visibility), and per-frame `void_window_was_resized` detection.
+* **Edge-Triggered HID (`input.c`):** Unified `pressed`, `just_pressed`, and `just_released` queries for keyboard, mouse, and up to **4 hot-pluggable gamepads** with scaled deadzones (default `0.15`) and haptic rumble. Mouse coordinates are automatically mapped to logical canvas space (`SDL_RenderWindowToLogical`), alongside precise scroll wheel accumulation and a per-frame UTF-8 text input buffer.
+
+### System, Time, Concurrency & Spatial Audio (`core.c`, `time.c`, `thread.c`, `audio.c`)
+* **System & Time (`core.c`, `time.c`):** Logical CPU core detection (`void_get_core_count`), 64-bit OS kernel entropy (`BCryptGenRandom` / `/dev/urandom`), high-resolution monotonic ticks/counters, and backend delta-time.
+* **Concurrency (`thread.c`):** Detached worker threads, thread IDs, sleep, hardware spinlock backoff (`void_processor_pause`), and lock-free 32-bit atomic operations (`load`, `store`, `increment`, `decrement`, `compare`).
+* **32-Channel Spatial Audio (`audio.c`):** Multi-codec playback (`WAV`, `FLAC`, `MOD`, `MP3`, `OGG`) with per-channel volume, master volume, music controls, and real-time 2D spatialization (360° angle panning and distance attenuation).
 
 ## 3. Supported Platforms & Build Profiles
 
@@ -87,7 +113,7 @@ make purge      # Remove both build/ and dist/
 
 ### Built-in Test Suite & Sandbox
 
-The test executable (`src/main.c`) accepts individual module test flags or launches the interactive sandbox by default:
+The test executable (`src/main.c`) accepts individual subsystem test flags or launches the interactive sandbox by default:
 
 ```bash
 ./build/linux-x86_64/bin/VOID [system] [memory] [file] [thread] [render] [all]
@@ -97,7 +123,7 @@ The test executable (`src/main.c`) accepts individual module test flags or launc
 
 ```text
 dist/VOID-0.1.0-beta-<os>-<arch>[-<tag>]/
-├── VOID_Launcher[.exe]   # Relocatable entry point (sets CWD & launches bin/VOID)
+├── VOID_Launcher[.exe]   # Relocatable entry point (sets CWD, reads .ini, launches bin/)
 ├── bin/
 │   ├── VOID[.exe]        # Main binary
 │   └── *.dll             # (Windows) VOID.dll and runtime dependencies
@@ -155,12 +181,12 @@ int main(void) {
 
 ### `v0.1.x` — PAL Consolidation & ARM64 Foundations *(Current Branch)*
 
-* [x] Strict C17 micro-kernel, hierarchical/scoped virtual memory arenas (`VoidArena` / `VoidScope`), and lock-free ring-buffer logger with file rotation.
+* [x] Strict C17 micro-kernel, hierarchical/scoped virtual memory arenas (`VoidArena` / `VoidScope`), and lock-free ring-buffer logger with file rotation & prompt-safe non-blocking terminal input.
 * [x] Windowing, 2D rendering, FBO targets, zero-allocation vector geometry (`gfx.c`), logical-resolution input, 4-player gamepads, and 32-channel spatial audio.
-* [x] Native file I/O (`mtime`, copy, arena read), dynamic library hot-reloading, 64-bit hardware entropy, and relocatable `VOID_Launcher` stub.
+* [x] Native file I/O (`mtime`, copy, arena read), dynamic library hot-reloading, 64-bit hardware entropy, and relocatable `VOID_Launcher` stub with `.ini` override support.
 * [x] Multi-profile GCC / MinGW-w64 build system (`legacy` / `enhanced`) for Linux & Windows (`x86_64`, `x86`) with automated release packaging.
 * [ ] **Linux `arm64` support** via GCC cross-compilation integrated into the `Makefile` and profile system.
-* [ ] **Windows `arm64` support** (via MinGW-w64 GCC as toolchain support matures, or `llvm-mingw`).
+* [ ] **Windows `arm64` support** (via MinGW-w64 GCC as toolchain support matures).
 
 ### `v0.2.0` — Native OpenGL Stack, Typography & Clang Integration *(Next Major)*
 

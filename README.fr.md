@@ -1,37 +1,63 @@
 # Framework VOID (`v0.1.0-beta`)
 
-*Lire dans d'autres langues : [English](README.md)*
+*Lire dans une autre langue : [English](README.md)*
 
-**VOID** est une couche d'abstraction de plateforme (PAL) bas niveau et déterministe, écrite en **C17** strict et distribuée sous licence **LGPL 3**. Conçu pour le *Data-Oriented Design* (DOD) et les applications graphiques temps réel (notamment en tant que socle natif du moteur **SOUL**), VOID impose un modèle d'exécution sans allocation dynamique et une isolation stricte vis-à-vis du système d'exploitation et des dépendances tierces.
+**VOID** est une couche d'abstraction plateforme (PAL) bas niveau et déterministe, écrite en **C17** strict et distribuée sous licence **LGPL-3.0**. Conçu comme le socle natif du moteur **SOUL**, VOID impose un modèle zéro allocation en runtime, une ABI C17 opaque (`extern "C"`) et une isolation totale vis-à-vis du système d'exploitation et des backends tiers.
 
-## 1. Philosophie & Architecture
+## 1. Philosophie & Garanties Architecturales
 
-VOID établit une frontière stricte entre la logique applicative/moteur et le matériel ou le système d'exploitation sous-jacent :
+VOID trace une frontière stricte entre la logique moteur/applicative et le système d'exploitation :
 
-* **Zéro `malloc`/`free` à l'exécution :** Toutes les allocations du moteur et des sous-systèmes sont servies depuis une unique réservation de mémoire virtuelle OS, subdivisée en arènes linéaires déterministes protégées par spinlocks (`VoidArena`).
-* **ABI C17 Opaque :** Chaque ressource (`VoidArena`, `VoidWindow`, `VoidTexture`, `VoidSound`, `VoidMusic`) est exposée sous forme de type opaque derrière une API `extern "C"` épurée (`void.h`), garantissant une interopérabilité native C17/C++20 et une gestion propre de la visibilité des symboles DLL/SO (`VOID_API`).
-* **Distribution Relocalisable :** La compilation produit une bibliothèque partagée (`libVOID.so` / `VOID.dll`), l'exécutable principal dans `bin/`, ainsi qu'un lanceur natif léger (`VOID_Launcher`) à la racine qui résout son propre répertoire, configure le dossier de travail et relaie l'exécution de manière transparente.
+* **Zéro `malloc`/`free` en runtime :** Toutes les allocations proviennent d'une unique réservation de mémoire virtuelle OS, découpée en arènes linéaires déterministes protégées par spinlock (`VoidArena`).
+* **ABI C17 Opaque :** Chaque handle (`VoidArena`, `VoidWindow`, `VoidTexture`, `VoidSound`, `VoidMusic`) est exposé derrière une façade `VOID_API` propre (`void.h`), sans jamais exposer les en-têtes OS ou tiers (`SDL2`, Win32, POSIX) au code C17/C++20 en aval.
+* **Relocalisable par conception :** Chaque distribution embarque un lanceur natif léger (`VOID_Launcher`) à la racine qui résout son propre dossier, fixe le répertoire de travail, gère les surcharges `.ini` (`target`, `args`) et délègue l'exécution vers `bin/`.
 
-## 2. Vue d'ensemble des Sous-systèmes
+## 2. Architecture & Particularités Techniques (`src/` — 16 fichiers)
 
-| Module | Fichiers sources | Capacités clés |
-| :--- | :--- | :--- |
-| **Système & Temps** | `core.c`, `time.c` | Cycle de vie des sous-systèmes, détection des cœurs CPU logiques (`void_get_core_count`), entropie noyau 64 bits (`void_get_random_seed` via `BCryptGenRandom` / `/dev/urandom`), horloge monotone haute résolution et calcul du delta-time. |
-| **Arènes Mémoire** | `memory.c` | Réservation unique de mémoire virtuelle OS (`VirtualAlloc` / `mmap`), sous-arènes hiérarchiques (`ROOT_MASTER`, `LEVEL`, `FRAME`), retours arrière par portée en $O(1)$ (`VoidScope`), réallocation sur place en sommet de pile (`realloc`), promotion inter-arènes (`void_arena_memmove`), utilitaires de chaînes (`strdup`, `strndup`, `sprintf`) et télémétrie temps réel aux normes IEC base 2 (`B`, `KiB`, `MiB`, `GiB`). |
-| **Fenêtrage** | `window.c` | Création de fenêtre compatible HighDPI par masques de bits, mutateurs/accesseurs à chaud (plein écran, sans bordure, redimensionnable, capture souris, réduction/maximisation), détection de redimensionnement et mise à l'échelle logique du canevas. |
-| **Rendu 2D & VRAM** | `render.c`, `texture.c` | Primitives 2D accélérées matériellement (unitaires et par lots), chargement de textures depuis le disque ou la mémoire, mise à jour de pixels en streaming (`void_texture_update`, `void_texture_update_rect`), cibles de rendu hors écran (FBO), filtrage (`NEAREST`, `LINEAR`, `BEST`) et modes de fusion personnalisés (dont l'alpha prémultiplié). |
-| **Géométrie Zéro-Alloc** | `gfx.c` | Tessellation vectorielle 2D accélérée utilisant des allocations temporaires dans l'arène de frame (empreinte nette de 0 octet par appel de dessin) : triangles, quads, quads texturés, cercles, ellipses, anneaux, capsules, secteurs circulaires, rectangles arrondis, lignes épaisses, courbes de Bézier quadratiques et polygones concaves (triangulation par *Ear Clipping*). |
-| **Interfaces Humaines (HID)** | `input.c` | Détection d'états et de fronts clavier, souris et manettes (`pressed`, `just_pressed`, `just_released`), coordonnées souris alignées sur la résolution logique, suivi de la molette et support jusqu'à 4 manettes branchables à chaud avec zones mortes radiales et retour haptique. |
-| **Audio Spatialisé** | `audio.c` | Lecture multi-codecs (`WAV`, `FLAC`, `MOD`, `MP3`, `OGG`) sur 32 canaux matériels avec contrôle de volume individuel, volume principal et spatialisation 2D en temps réel (panoramique à 360° et atténuation linéaire selon la distance). |
-| **Fichiers & Hot-Reload** | `file.c`, `library.c` | Appels système directs (`CreateFileA`/`open`) pour la lecture dans l'arène, l'écriture, la copie et la lecture de `mtime`, couplés au chargement dynamique de bibliothèques (`LoadLibraryA`/`dlopen`) pour le rechargement à chaud des modules de gameplay. |
-| **Concurrence** | `thread.c` | Threads workers détachés, identifiants de threads, mise en veille, pause matérielle de spinlock (`void_processor_pause`) et opérations atomiques lock-free (`load`, `store`, `increment`, `decrement`, `compare`). |
-| **Journalisation Lock-Free** | `log.c` | Tampon circulaire lock-free de 1024 entrées sans allocation, niveaux de sévérité (`DEET`, `INFO`, `OK`, `WARN`, `ERROR`, `FATAL`), coloration console ANSI et Win32, rotation automatique de fichiers à 1 MiB, purge des anciens logs, dossiers cachés et en-têtes de session (version, commit Git, compilateur, OS/arch, cœurs CPU, PID). |
+Plutôt que d'encapsuler des appels OS/SDL un par un, chaque brique adopte des partis pris techniques pensés pour le *Data-Oriented Design* (DOD) et le temps réel :
+
+### Arènes Mémoire (`memory.c`)
+* **Réservation OS unique :** Réserve un seul bloc de mémoire virtuelle contigu (`VirtualAlloc` sous Windows, `mmap` sous POSIX) en tant que `ROOT_MASTER`, puis y découpe jusqu'à 16 sous-arènes enregistrées (`void_arena_suballoc`), chacune protégée par son propre spinlock atomique.
+* **Cycles de vie en $O(1)$ :** Réinitialisation instantanée (`void_arena_reset`) et rollbacks imbriqués par portée (`VoidScope` via `void_arena_push` / `void_arena_pop`). Passer `NULL` cible automatiquement l'arène par défaut active (`void_memory_set_default_arena`).
+* **Optimisations sommet de pile & Télémétrie :** `void_arena_realloc` redimensionne en place sans copie lorsque le bloc se trouve au sommet de l'arène ; `void_arena_memmove` promeut des données vers une autre arène et rembobine la source si elle était au sommet. Inclut des utilitaires chaînes sur arène (`strdup`, `strndup`, `sprintf`) et une télémétrie en base 2 IEC (`B`, `KiB`, `MiB`, `GiB`).
+
+### Géométrie Vectorielle Zéro-Alloc & Rendu 2D (`gfx.c`, `render.c`, `texture.c`)
+* **Tessellation vectorielle à 0 octet net (`gfx.c`) :** Les formes 2D accélérées matériellement (cercles, ellipses, anneaux, secteurs angulaires, capsules, rectangles arrondis, lignes épaisses, courbes de Bézier quadratiques, polygones réguliers, quads texturés) allouent leurs tampons temporaires dans un `VoidScope` immédiatement libéré après soumission. Le nombre de segments s'adapte dynamiquement au rayon (borné entre 16 et 256).
+* **Triangulation de polygones concaves (`gfx.c`) :** Détecte automatiquement la convexité ; les formes convexes passent par un *triangle fan* rapide, tandis que les polygones concaves sont triangulés à la volée par **Ear Clipping** avec normalisation du sens d'enroulement.
+* **VRAM, FBO & Alpha Prémultiplié (`texture.c`, `render.c`) :** Les handles opaques `VoidTexture` mettent en cache leurs dimensions dans l'arène et supportent le chargement depuis disque ou mémoire (`void_texture_load_from_memory`), le streaming de pixels RGBA32 (`update` / `update_rect`), les cibles de rendu FBO hors-écran (`void_texture_create_target` / `void_window_set_render_target`), le filtrage par texture (`NEAREST`, `LINEAR`, `BEST`), la mise à l'échelle logique et les modes de fusion en alpha prémultiplié (`VOID_BLEND_PREMULTIPLIED`, `VOID_BLEND_ADD_PREMULTIPLIED`).
+
+### Journalisation Lock-Free & Terminal Interactif (`log.c`)
+* **Ring Buffer sans allocation :** Tampon circulaire MPSC lock-free de 1024 entrées (messages de 256 octets) horodatées par ticks haute résolution, avec identifiant de thread et 6 niveaux de sévérité (`DEET`, `INFO`, `OK`, `WARN`, `ERROR!`, `FATAL!`).
+* **En-têtes de session & Rotation automatique :** Écrit un en-tête complet (nom d'application, version, commit Git, mode de build, standard C, compilateur, OS/arch, cœurs CPU, PID), effectue une rotation automatique à `1 MiB`, purge les anciens fichiers (`max_files`, 10 par défaut) et gère les dossiers de logs cachés (`.logs` sous POSIX, `FILE_ATTRIBUTE_HIDDEN` sous Windows).
+* **Console non-bloquante synchronisée :** `void_console_enable_input` / `void_console_poll_line` lisent `stdin` de façon asynchrone (`termios` + `poll` sous POSIX, Console Input API sous Windows). `void_log_flush()` efface puis redessine proprement l'invite `> ` en cours pour que les logs entrants ne corrompent jamais la saisie.
+
+### Lanceur Relocalisable (`launcher.c`)
+* **Point d'entrée autonome :** Résout son propre chemin exécutable (`GetModuleFileNameA` / `/proc/self/exe`), place le répertoire de travail à la racine de la distribution et exécute `bin/<cible>`.
+* **Surcharge sans recompilation (`.ini`) :** Par défaut, retire `_Launcher` et `.exe` de son propre nom pour déduire le binaire dans `bin/`. Si un fichier `<NomDuStub>.ini` (prioritaire) ou `launcher.ini` (fallback) est présent à côté du lanceur, il surcharge la cible et préfixe les arguments par défaut avant de transmettre ceux de l'utilisateur :
+  ```ini
+  # Exemple : DroneWarfare.ini (à côté d'un lanceur renommé DroneWarfare)
+  target = SOUL
+  args = --module bin/libdrone_warfare.so
+  ```
+
+### Fichiers Natifs & Socle Hot-Reload (`file.c`, `library.c`)
+* **Appels système directs (`file.c`) :** Contourne la mise en tampon `stdio` via `CreateFileA`/`ReadFile`/`WriteFile` (Windows) et `open(O_CLOEXEC)`/`read`/`write` (POSIX). `void_file_read` alloue directement dans l'arène par défaut avec un octet nul final (`'\0'`) et rembobine via `VoidScope` en cas d'erreur de lecture.
+* **Briques de Hot-Reload (`file.c`, `library.c`) :** Associe `void_file_get_mtime` (précision nanoseconde), `void_file_copy` (tampon 16 KiB pour les copies temporaires non verrouillées) et le chargement dynamique multi-OS (`LoadLibraryA`/`dlopen`) pour recharger des modules/shards de gameplay à chaud.
+
+### Fenêtrage & Périphériques HID (`window.c`, `input.c`)
+* **Fenêtrage HighDPI (`window.c`) :** Création pilotée par masques de bits, accesseurs/mutateurs temps réel (plein écran bureau, sans bordure, redimensionnable, capture souris, minimisation/maximisation, visibilité du curseur) et détection par frame via `void_window_was_resized`.
+* **HID sur front montant/descendant (`input.c`) :** États unifiés `pressed`, `just_pressed` et `just_released` pour clavier, souris et jusqu'à **4 manettes hot-plug** avec zones mortes redimensionnées (`0.15` par défaut) et vibrations haptiques. Les coordonnées souris sont converties en espace logique (`SDL_RenderWindowToLogical`), avec suivi précis de la molette et tampon UTF-8 par frame pour la saisie texte.
+
+### Système, Temps, Concurrence & Audio Spatialisé (`core.c`, `time.c`, `thread.c`, `audio.c`)
+* **Système & Temps (`core.c`, `time.c`) :** Détection des cœurs CPU logiques (`void_get_core_count`), entropie noyau 64 bits (`BCryptGenRandom` / `/dev/urandom`), ticks/compteurs monotones haute résolution et delta-time backend.
+* **Concurrence (`thread.c`) :** Threads détachés, identifiants de thread, mise en veille, backoff matériel (`void_processor_pause`) et opérations atomiques 32 bits lock-free (`load`, `store`, `increment`, `decrement`, `compare`).
+* **Audio Spatialisé 32 Canaux (`audio.c`) :** Lecture multi-codecs (`WAV`, `FLAC`, `MOD`, `MP3`, `OGG`) avec volume par canal, volume maître, contrôle musical et spatialisation 2D temps réel (panoramique 360° et atténuation par distance).
 
 ## 3. Plateformes Supportées & Profils de Build
 
-VOID s'appuie sur un système de build par profils (`legacy` vs `enhanced`) pour concilier une compatibilité maximale avec les anciens systèmes et l'exploitation des runtimes modernes depuis un unique `Makefile`.
+VOID s'appuie sur un système de profils (`legacy` vs `enhanced`) pour concilier compatibilité OS étendue et runtimes modernes depuis un unique `Makefile`.
 
-| OS Cible | Architectures | Profil `legacy` | Profil `enhanced` | Toolchain |
+| OS Cible | Architectures | Profil `legacy` | Profil `enhanced` | Chaîne de compilation |
 | :--- | :--- | :--- | :--- | :--- |
 | **Linux** | `x86_64`, `x86` | `glibc 2.17` | `glibc 2.31+` | GCC |
 | **Windows** | `x86_64`, `x86` | `msvcrt` | `ucrt` | MinGW-w64 GCC |
@@ -46,16 +72,16 @@ Les dépendances précompilées (`SDL2`, `SDL2_image`, `SDL2_mixer`) sont résol
 | :--- | :--- | :--- | :--- |
 | `OS` | `linux`, `windows` | OS hôte | Système d'exploitation cible. |
 | `ARCH` | `x86_64`, `x86` | Arch hôte | Architecture CPU cible. |
-| `MODE` | `debug`, `release` | `debug` | Debug (`-Og -g`, console) ou Release durcie (`-O2`, PIE, RELRO, protection de pile, `-mwindows`). |
-| `TAG` | `legacy`, `enhanced`, *(libre)* | *(aucun)* | Suffixe de profil ; sélectionne `glibc 2.17` / `2.31` sous Linux et isole les dossiers de sortie. |
+| `MODE` | `debug`, `release` | `debug` | Debug (`-Og -g`, console) ou Release durci (`-O2`, PIE, RELRO, stack protection, `-mwindows`). |
+| `TAG` | `legacy`, `enhanced`, *(libre)* | *(aucun)* | Suffixe de profil ; sélectionne `glibc 2.17` / `2.31` sous Linux et isole les répertoires de sortie. |
 | `GLIBC` | ex. `2.17`, `2.31` | *(via `TAG`)* | Surcharge explicite du triplet `glibc` sous Linux. |
 | `RUNTIME` | `msvcrt`, `ucrt` | `msvcrt` | Sélection du runtime C Windows (`x86_64`). |
-| `ARGS` | Drapeaux de test | *(aucun)* | Arguments transmis à l'exécutable lors de `make run`. |
+| `ARGS` | Drapeaux de test | *(aucun)* | Arguments transmis à l'exécutable par `make run`. |
 
 ### Commandes Courantes
 
 ```bash
-# Inspecter la toolchain résolue, les répertoires et les flags
+# Inspecter la toolchain, les répertoires et les drapeaux résolus
 make info
 
 # Compiler l'exécutable, la bibliothèque partagée (libVOID.so / VOID.dll) et le lanceur
@@ -68,10 +94,10 @@ make stub
 # Cross-compiler pour Windows x86_64 (UCRT) en mode release depuis Linux
 make OS=windows ARCH=x86_64 RUNTIME=ucrt TAG=enhanced MODE=release all
 
-# Compiler pour Linux x86_64 en ciblant le profil legacy (glibc 2.17)
+# Compiler Linux x86_64 pour le profil legacy (glibc 2.17)
 make OS=linux ARCH=x86_64 TAG=legacy MODE=release all
 
-# Lancer le binaire compilé (utilise automatiquement Wine pour Windows depuis Linux)
+# Exécuter le binaire (utilise Wine automatiquement lors de la cross-compilation Windows sous Linux)
 make run
 make run ARGS="all"
 
@@ -82,12 +108,12 @@ make release
 make clean      # Supprime les objets/dépendances pour la cible et le mode courants
 make fclean     # Supprime tout l'arbre de build de la cible courante
 make distclean  # Supprime les archives dans dist/
-make purge      # Supprime intégralement build/ et dist/
+make purge      # Supprime à la fois build/ et dist/
 ```
 
-### Suite de Tests Intégrée & Bac à Sable
+### Suite de Tests & Sandbox Intégrée
 
-L'exécutable de test (`src/main.c`) accepte des drapeaux par module ou lance par défaut le bac à sable interactif :
+L'exécutable de test (`src/main.c`) accepte des filtres par sous-système ou lance le bac à sable interactif par défaut :
 
 ```bash
 ./build/linux-x86_64/bin/VOID [system] [memory] [file] [thread] [render] [all]
@@ -97,19 +123,19 @@ L'exécutable de test (`src/main.c`) accepte des drapeaux par module ou lance pa
 
 ```text
 dist/VOID-0.1.0-beta-<os>-<arch>[-<tag>]/
-├── VOID_Launcher[.exe]   # Point d'entrée relocalisable (définit le CWD et lance bin/VOID)
+├── VOID_Launcher[.exe]   # Point d'entrée relocalisable (CWD, lecture .ini, lancement bin/)
 ├── bin/
 │   ├── VOID[.exe]        # Binaire principal
 │   └── *.dll             # (Windows) VOID.dll et dépendances runtime
 ├── lib/
-│   ├── libVOID.so        # (Linux) Bibliothèque partagée et fichiers .so vendor
+│   ├── libVOID.so        # (Linux) Bibliothèque partagée et .so vendor
 │   └── libVOID.dll.a     # (Windows) Bibliothèque d'importation pour l'édition de liens
 ├── include/              # En-têtes publics C17 (void.h, voiddef.h)
 ├── assets/               # Ressources runtime (si présentes)
 └── README.md
 ```
 
-## 5. Démarrage Rapide (C17)
+## 5. Démarrage Rapide Minimal (C17)
 
 ```c
 #include "void.h"
@@ -141,7 +167,7 @@ int main(void) {
         void_render_present(window);
 
         void_log_flush();
-        void_arena_reset(frame); // Nettoyage O(1) à chaque frame
+        void_arena_reset(frame); // Nettoyage par frame en O(1)
     }
 
     void_memory_set_default_arena(NULL);
@@ -153,27 +179,27 @@ int main(void) {
 
 ## 6. Feuille de Route
 
-### `v0.1.x` — Consolidation de la PAL & Fondations ARM64 *(Branche actuelle)*
+### `v0.1.x` — Consolidation de la PAL & Bases ARM64 *(Branche actuelle)*
 
-* [x] Micro-noyau C17 strict, arènes de mémoire virtuelle hiérarchiques/scopées (`VoidArena` / `VoidScope`) et logger lock-free avec rotation de fichiers.
-* [x] Fenêtrage, rendu 2D, cibles FBO, géométrie vectorielle zéro-allocation (`gfx.c`), entrées adaptées à la résolution logique, 4 manettes et audio spatialisé sur 32 canaux.
-* [x] Entrées/sorties fichiers natives (`mtime`, copie, lecture en arène), chargement dynamique pour hot-reload, entropie matérielle 64 bits et lanceur relocalisable `VOID_Launcher`.
-* [x] Système de build GCC / MinGW-w64 multi-profils (`legacy` / `enhanced`) pour Linux & Windows (`x86_64`, `x86`) avec packaging automatisé.
+* [x] Micro-noyau C17 strict, arènes virtuelles hiérarchiques/scopées (`VoidArena` / `VoidScope`), et logger lock-free avec rotation de fichiers et console non-bloquante synchronisée.
+* [x] Fenêtrage, rendu 2D, cibles FBO, géométrie vectorielle zéro-allocation (`gfx.c`), entrées en résolution logique, 4 manettes et audio spatialisé 32 canaux.
+* [x] Entrées/sorties fichiers natives (`mtime`, copie, lecture sur arène), chargement dynamique pour le hot-reload, entropie matérielle 64 bits et lanceur relocalisable `VOID_Launcher` avec surcharges `.ini`.
+* [x] Système de build multi-profils GCC / MinGW-w64 (`legacy` / `enhanced`) pour Linux & Windows (`x86_64`, `x86`) avec packaging release automatisé.
 * [ ] **Support Linux `arm64`** via cross-compilation GCC intégrée au `Makefile` et au système de profils.
-* [ ] **Support Windows `arm64`** (via MinGW-w64 GCC dès maturité de la toolchain, ou `llvm-mingw`).
+* [ ] **Support Windows `arm64`** (via MinGW-w64 GCC à mesure de sa maturité).
 
-### `v0.2.0` — Stack OpenGL Native, Typographie & Intégration Clang *(Prochaine majeure)*
+### `v0.2.0` — Pile OpenGL Native, Typographie & Intégration Clang *(Prochaine majeure)*
 
-* [ ] **Migration de SDL2 vers une stack OpenGL native :** Remplacement de `SDL2`, `SDL2_image` et `SDL2_mixer` par une pile bas niveau (**OpenGL**, **GLFW**, **GLAD**, **OpenAL**) pour débloquer les shaders GLSL programmables, le batching VBO/VAO et un contrôle total du pipeline de rendu.
-* [ ] **Typographie native (`FreeType`) :** Ajout de **FreeType** pour la rastérisation vectorielle de polices et la génération d'atlas de glyphes.
-* [ ] **Intégration Clang/LLVM :** Support complet de Clang/LLVM aux côtés de GCC pour étendre la cross-compilation vers le desktop, le mobile, le web et les consoles.
-* [ ] **Évolution du système de build (`CMake`) :** Introduction de **CMake** (en complément ou remplacement du `Makefile`) pour faciliter l'intégration dans **SOUL** et les IDE modernes.
+* [ ] **Migration de SDL2 vers une pile OpenGL native :** Remplacement de `SDL2`, `SDL2_image` et `SDL2_mixer` par une pile plus bas niveau (**OpenGL**, **GLFW**, **GLAD**, **OpenAL**) pour débloquer les shaders GLSL programmables, le batching VBO/VAO et le contrôle complet du rendu.
+* [ ] **Typographie native (`FreeType`) :** Introduction de **FreeType** pour la rastérisation vectorielle de polices et la génération d'atlas de glyphes.
+* [ ] **Intégration Clang/LLVM :** Support de premier plan pour Clang/LLVM aux côtés de GCC afin d'élargir la cross-compilation desktop, mobile, web et consoles.
+* [ ] **Évolution du build (`CMake`) :** Introduction de **CMake** (en complément ou remplacement du `Makefile`) pour une intégration fluide avec **SOUL** et les IDE modernes.
 
 ### Horizon Long Terme
 
-* [ ] **Architecture modulaire `*.void` :** Découpage en un micro-noyau `void-core` et des modules rechargeables à chaud (`gfx.void`, `audio.void`, `input.void`, `net.void`).
-* [ ] **Conteneurs d'assets binaires (`assets.void`) :** Packs binaires alignés et mappés en mémoire pour le streaming direct vers la VRAM et les tampons audio.
-* [ ] **RHI multi-backends & cibles étendues :** Abstraction du rendu vers **Vulkan**, **DirectX 11/12** et **Metal**, et portage élargi vers **macOS / iOS**, **Android**, **WebAssembly** et plateformes consoles.
+* [ ] **Architecture modulaire `*.void` :** Découpage en un noyau minimal `void-core` et des modules interchangeables à chaud (`gfx.void`, `audio.void`, `input.void`, `net.void`).
+* [ ] **Conteneurs d'assets binaires (`assets.void`) :** Packs alignés mappés en mémoire pour un streaming sans surcoût vers la VRAM et les tampons audio.
+* [ ] **RHI Multi-Backends & Cibles étendues :** Abstraction du rendu vers **Vulkan**, **DirectX 11/12** et **Metal**, ouvrant le portage vers **macOS / iOS**, **Android**, **WebAssembly** et consoles.
 
 ## 7. Licence
 
