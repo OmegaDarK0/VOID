@@ -353,9 +353,7 @@ else ifeq ($(BUILD_OS),linux)
 	@cp -P $(LIB_DIR)/*.so* $(DIST_DIR)/lib/ 2>/dev/null || true
 endif
 	@echo "$(BLUE)[STAGE] Attaching documentation...$(NC)"
-ifneq ($(MODE),release)
 	@if [ -d "assets" ]; then cp -r assets $(DIST_DIR)/; fi
-endif
 	@cp *.md $(DIST_DIR)/ 2>/dev/null || true
 	@echo "$(GREEN)[SUCCESS] Stage ready in: $(DIST_DIR)$(NC)"
 
